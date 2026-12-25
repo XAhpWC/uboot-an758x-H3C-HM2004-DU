@@ -32,7 +32,7 @@ jobs:
         run: |
           sudo apt-get update -y
           sudo apt-get install -y --no-install-recommends \
-            build-essential bc bison flex device-tree-compiler git \
+            build-essential bc bison flex device-tree-compiler git zip \
             libgnutls28-dev libncurses-dev libpython3-dev libssl-dev \
             libtool openssl pkg-config python3 python3-dev python3-pyelftools \
             swig uuid-dev \
@@ -53,22 +53,36 @@ jobs:
           arm-none-eabi-gcc --version | head -n 1
           ./scripts/build-an758x.sh "$BOARD"
 
-      - name: Collect artifacts
-        run: |
-          mkdir -p release-assets
-          shopt -s nullglob
-          for f in "output/$BOARD"/*; do
-            base=$(basename "$f")
-            [ "$base" = "SHA256SUMS" ] && continue
-            new=${base/an7581-h3c-hm2004-du/uboot-an758x-H3C-HM2004-DU}
-            cp -v "$f" "release-assets/$new"
-          done
-          ls -lh release-assets/
-          (cd release-assets && sha256sum * > SHA256SUMS && cat SHA256SUMS)
-
       - name: Generate timestamp
         id: timestamp
         run: echo "datetime=$(TZ=Asia/Shanghai date +%Y%m%d%H%M%S)" >> "$GITHUB_OUTPUT"
+
+      - name: Collect artifacts
+        env:
+          DATETIME: ${{ steps.timestamp.outputs.datetime }}
+        run: |
+          rm -rf release-assets release-zips
+          mkdir -p release-assets release-zips
+          cp -v "output/$BOARD/an7581-h3c-hm2004-du-preloader.bin" \
+            "release-assets/uboot-an758x-H3C-HM2004-DU-preloader.bin"
+          cp -v "output/$BOARD/an7581-h3c-hm2004-du-bl31-u-boot.fip" \
+            "release-assets/uboot-an758x-H3C-HM2004-DU-bl31-u-boot.fip"
+          (
+            cd release-assets
+            sha256sum \
+              uboot-an758x-H3C-HM2004-DU-preloader.bin \
+              uboot-an758x-H3C-HM2004-DU-bl31-u-boot.fip \
+              > SHA256SUMS
+            cat SHA256SUMS
+          )
+          (
+            cd release-assets
+            zip -j "../release-zips/uboot-an758x-H3C-HM2004-DU-${DATETIME}.zip" \
+              uboot-an758x-H3C-HM2004-DU-preloader.bin \
+              uboot-an758x-H3C-HM2004-DU-bl31-u-boot.fip \
+              SHA256SUMS
+          )
+          ls -lh release-assets release-zips
 
       - name: Upload U-Boot artifact
         uses: actions/upload-artifact@v5
@@ -82,7 +96,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: uboot-an758x-H3C-HM2004-DU-${{ steps.timestamp.outputs.datetime }}
-          ASSET_DIR: release-assets
+          ASSET_DIR: release-zips
         run: |
           gh release create "$TAG" "$ASSET_DIR"/* \
             -R "$GITHUB_REPOSITORY" \
