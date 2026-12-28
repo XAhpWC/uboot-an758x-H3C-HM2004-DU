@@ -131,6 +131,8 @@ static size_t buffer_size;
 static phys_addr_t flash_all_alloc_addr;
 static size_t flash_all_alloc_size;
 static bool flash_all_upload_ready;
+/* Set after a UBI rebuild erased the FIP volume; cleared once U-Boot is written. */
+static bool uboot_update_required;
 static unsigned int downloads, replies;
 static bool backup_ready;
 static ulong backup_at;
@@ -291,9 +293,10 @@ static void build_info(void)
 		json_printf(&j, ",\"ram_bytes\":%llu,\"flash_bytes\":%llu",
 			    (unsigned long long)gd->ram_size, (unsigned long long)flash_size);
 		json_printf(&j, ",\"version\":"); json_string(&j, version_string);
-		json_printf(&j, ",\"ubi\":%s,\"rebuild\":%s,\"board_data\":[",
+		json_printf(&j, ",\"ubi\":%s,\"rebuild\":%s,\"need_uboot\":%s,\"board_data\":[",
 			    CONFIG_IS_ENABLED(CMD_UBI) ? "true" : "false",
-			    recovery_layout_present() ? "true" : "false");
+			    recovery_layout_present() ? "true" : "false",
+			    uboot_update_required ? "true" : "false");
 		for (index = 0; index < HTTPD_BOARD_DATA_MAX; index++) {
 			if (board_data_config(index, &board_data))
 				break;
@@ -1097,6 +1100,7 @@ static int run_flash_all(void)
 	}
 	printf("Restored %zu bytes from offset 0; skipped %u bad blocks.\n",
 	       buffer_size, skipped);
+	uboot_update_required = false;
 	ret = 0;
 out_unmap:
 	if (ret)
@@ -1171,6 +1175,8 @@ static int run_storage_job(void)
 
 		printf("Wrote and verified %zu bytes in UBI volume '%s' (CRC %08x).\n",
 		       request.size, request.target, actual_crc);
+		if (!strcmp(request.target, "fip"))
+			uboot_update_required = false;
 		return CMD_RET_SUCCESS;
 	}
 
@@ -1367,8 +1373,11 @@ static int run_bootloader_update(bool bl2)
 	}
 	if (!ret && memcmp(bl2 ? image : uploaded, verify, length))
 		ret = -EIO;
-	if (!ret)
+	if (!ret) {
 		printf("%s written and verified (%zu bytes).\n", bl2 ? "BL2" : "FIP", length);
+		if (!bl2)
+			uboot_update_required = false;
+	}
 out:
 	if (ret)
 		printf("%s update failed (%d).\n", bl2 ? "BL2" : "FIP", ret);
@@ -1622,6 +1631,8 @@ static int run_ubi_rebuild(void)
 		put_mtd_device(mtd);
 		return -EINVAL;
 	}
+	/* FIP is stored inside the erased partition, so a reflash is now mandatory. */
+	uboot_update_required = true;
 	phase = "erase";
 	ret = storage_mtd_erase(mtd, 0, mtd->size);
 	put_mtd_device(mtd);
@@ -1635,7 +1646,7 @@ out:
 	if (ret)
 		printf("UBI rebuild failed during %s (%d).\n", phase, ret);
 	else
-		puts("UBI rebuilt with empty base volumes. Write FIP, board data and system firmware before reboot.\n");
+		puts("UBI 已重建，请刷写 U-Boot（bl31-uboot.fip）、板级数据和系统固件后再重启。\n");
 	return ret;
 }
 
@@ -1700,6 +1711,38 @@ static int run_board_data_update(void)
 
 static int run_action(void);
 
+/* Reject boot or reset commands typed into the Web command console. */
+static bool command_triggers_boot_or_reset(void)
+{
+	static const char *const blocked[] = {
+		"reset", "reboot", "boot", "bootd", "bootm", "booti", "bootz",
+		"bootefi", "bootmenu", "bootflow", "run", "poweroff", "sysreset",
+	};
+	const char *p = command_buf;
+	unsigned int i;
+	size_t len;
+
+	for (;;) {
+		while (*p == ' ' || *p == '\t' || *p == ';' || *p == '&' ||
+		       *p == '|' || *p == '\n')
+			p++;
+		if (!*p)
+			return false;
+		len = 0;
+		while (p[len] && !strchr(" \t;&|\n", p[len]))
+			len++;
+		for (i = 0; i < ARRAY_SIZE(blocked); i++) {
+			if (strlen(blocked[i]) == len &&
+			    !strncmp(p, blocked[i], len))
+				return true;
+		}
+		/* Skip arguments up to the next command separator. */
+		p += len;
+		while (*p && *p != ';' && *p != '&' && *p != '|' && *p != '\n')
+			p++;
+	}
+}
+
 static int run_captured_job(void)
 {
 	char saved_stdout[STDIO_NAME_LEN];
@@ -1733,7 +1776,12 @@ static int run_captured_job(void)
 		if (!ret) ret = env_save();
 		break;
 	case HTTP_JOB_COMMAND:
-		ret = run_command(command_buf, 0);
+		if (uboot_update_required && command_triggers_boot_or_reset()) {
+			puts("UBI 已重建，请先刷写 U-Boot（bl31-uboot.fip）后再启动系统或重启。\n");
+			ret = CMD_RET_FAILURE;
+		} else {
+			ret = run_command(command_buf, 0);
+		}
 		break;
 	case HTTP_JOB_ACTION:
 		led_activity_on();
@@ -1764,6 +1812,12 @@ static int run_captured_job(void)
 static int run_action(void)
 {
 	ulong load_addr;
+
+	if (uboot_update_required &&
+	    (!strcmp(action_buf, "boot-production") || !strcmp(action_buf, "reset"))) {
+		puts("UBI 已重建，请先刷写 U-Boot（bl31-uboot.fip）后再启动系统或重启。\n");
+		return CMD_RET_FAILURE;
+	}
 
 	if (!strcmp(action_buf, "boot-production"))
 		return run_command("run boot_production", 0);
