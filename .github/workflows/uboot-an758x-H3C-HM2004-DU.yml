@@ -67,6 +67,40 @@ jobs:
             "release-assets/uboot-an758x-H3C-HM2004-DU-preloader.bin"
           cp -v "output/$BOARD/an7581-h3c-hm2004-du-bl31-u-boot.fip" \
             "release-assets/uboot-an758x-H3C-HM2004-DU-bl31-u-boot.fip"
+          BUILD_TS="$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')"
+          NOTES_FILE="doc/更新说明.md"
+          SECTION=""
+          if [ -f "$NOTES_FILE" ]; then
+            # 取不晚于构建时间的最新一条更新记录，标题格式：### YYYY-MM-DD HH:MM:SS
+            SECTION="$(awk -v now="$BUILD_TS" '
+              /^### / {
+                if (found) exit
+                if (substr($0, 5) <= now) { found = 1 }
+                next
+              }
+              found && (/^## / || /^---/) {exit}
+              found && NF {print}
+            ' "$NOTES_FILE")"
+            # 没有匹配时，退回取文档中最新的第一条更新记录
+            if [ -z "$SECTION" ]; then
+              SECTION="$(awk '
+                /^### / {if (found) exit; found=1; next}
+                found && (/^## / || /^---/) {exit}
+                found && NF {print}
+              ' "$NOTES_FILE")"
+            fi
+          fi
+          {
+            echo "构建时间：${BUILD_TS} (UTC+8)"
+            echo "提交：${GITHUB_SHA}"
+            echo
+            if [ -n "$SECTION" ]; then
+              echo "$SECTION"
+            else
+              echo "Automatic U-Boot build for H3C HM2004-DU (commit ${GITHUB_SHA})."
+            fi
+          } > "release-assets/更新说明.txt"
+          cat "release-assets/更新说明.txt"
           (
             cd release-assets
             sha256sum \
@@ -80,12 +114,13 @@ jobs:
             zip -j "../release-zips/uboot-an758x-H3C-HM2004-DU-${DATETIME}.zip" \
               uboot-an758x-H3C-HM2004-DU-preloader.bin \
               uboot-an758x-H3C-HM2004-DU-bl31-u-boot.fip \
-              SHA256SUMS
+              SHA256SUMS \
+              更新说明.txt
           )
           ls -lh release-assets release-zips
 
       - name: Upload U-Boot artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: uboot-an758x-H3C-HM2004-DU-${{ steps.timestamp.outputs.datetime }}
           path: release-assets/
@@ -101,5 +136,5 @@ jobs:
           gh release create "$TAG" "$ASSET_DIR"/* \
             -R "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
-            --title "uboot-an758x-H3C-HM2004-DU ${{ steps.timestamp.outputs.datetime }}" \
-            --notes "Automatic U-Boot build for H3C HM2004-DU (commit ${GITHUB_SHA})."
+            --title "uboot-an758x-H3C-HM2004-DU-${{ steps.timestamp.outputs.datetime }}" \
+            --notes-file "release-assets/更新说明.txt"
